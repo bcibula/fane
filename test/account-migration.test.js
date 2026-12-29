@@ -152,3 +152,30 @@ test('every historical trade column is protected except the two review fields', 
   });
   assert.deepEqual(editable.sort(), ['outcome', 'post_mortem']);
 });
+
+for (const alias of ['id', 'rowid', '_rowid_', 'oid', 'ROWID', '"rowid"']) {
+  test(`a historical trade cannot be renumbered through ${alias}, alone or with a permitted edit`, () => {
+    migrate();
+    const before = dump();
+    for (const sql of [
+      `UPDATE trades SET ${alias} = 9001 WHERE id = 1`,
+      `UPDATE trades SET ${alias} = ${alias} + 9000`,
+      `UPDATE trades SET outcome = 'x', ${alias} = 9001 WHERE id = 1`,
+      `UPDATE trades SET ${alias} = 9001, post_mortem = 'x' WHERE id = 1`,
+      `UPDATE trades SET post_mortem = 'x', outcome = 'y', ${alias} = 9001 WHERE id = 1`,
+      `UPDATE OR REPLACE trades SET ${alias} = 2 WHERE id = 1`,
+      `UPDATE OR IGNORE trades SET ${alias} = 9001 WHERE id = 1`,
+    ]) assert.throws(() => db.exec(sql), /read-only|cannot be renumbered/, sql);
+    assert.equal(dump(), before, 'including the narrative half of a combined edit');
+
+    db.exec(`UPDATE trades SET post_mortem = 'note', outcome = 'lesson' WHERE ${alias} = 1`);
+    assert.deepEqual(db.prepare('SELECT id, post_mortem, outcome FROM trades').raw().all(),
+      [[1, 'note', 'lesson'], [2, null, null]]);
+  });
+}
+
+test('a database missing the renumbering protection is not ready for IBKR', () => {
+  migrate();
+  db.exec('DROP TRIGGER trades_history_no_renumber');
+  assert.equal(isAccountSchemaReady(db), false);
+});

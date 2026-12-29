@@ -112,6 +112,12 @@ const PROTECTIONS = [
       account_source, order_id ON trades
     WHEN ${HISTORICAL}
     ${abort('historical trades are read-only except post_mortem and outcome')}`],
+  // A column list matches names as written, so "UPDATE OF id" misses SQLite's
+  // aliases for the same value (rowid, _rowid_, oid). Compare the value itself.
+  ['trigger', 'trades_history_no_renumber', `
+    CREATE TRIGGER IF NOT EXISTS trades_history_no_renumber
+    BEFORE UPDATE ON trades WHEN ${HISTORICAL} AND NEW.id IS NOT OLD.id
+    ${abort('historical trades cannot be renumbered')}`],
   ['trigger', 'trades_history_no_delete', `
     CREATE TRIGGER IF NOT EXISTS trades_history_no_delete
     BEFORE DELETE ON trades WHEN ${HISTORICAL}
