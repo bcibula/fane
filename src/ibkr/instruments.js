@@ -22,18 +22,13 @@
 
 import { EventName } from '@stoqey/ib';
 import ibkr from './connection.js';
+import { nextRequestId } from './request-ids.js';
 import { getDb } from '../db/schema.js';
 import { now } from '../utils/time.js';
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 const CONTRACT_DETAILS_TIMEOUT_MS = 10_000;
-
-// reqId namespace for contract-details lookups — distinct from the reqIds
-// used elsewhere (account.js's ACCOUNT_SUMMARY_REQ_ID=1001, orders.js's
-// reqIds(-1)-assigned order IDs) so a stray late event can't be mistaken
-// for one of ours.
-let nextReqId = 9001;
 
 // Learner-facing labels for IBKR SecType codes. Falls back to the raw code
 // for anything not listed here.
@@ -124,7 +119,7 @@ function writeCached(record) {
  */
 function getContractDetails(conId) {
   const api = ibkr.getApi();
-  const reqId = nextReqId++;
+  const reqId = nextRequestId();
   let details = null;
 
   return new Promise((resolve, reject) => {

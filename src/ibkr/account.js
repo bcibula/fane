@@ -30,13 +30,14 @@
 
 import { EventName } from '@stoqey/ib';
 import ibkr from './connection.js';
+import { nextRequestId } from './request-ids.js';
 import { now } from '../utils/time.js';
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 // Fixed reqId for account summary. IB requires a unique reqId per active
 // subscription. We cancel before each new call so reuse is safe.
-const ACCOUNT_SUMMARY_REQ_ID = 1001;
+const ACCOUNT_SUMMARY_REQ_ID = nextRequestId();
 
 // Account summary tags to request. Covers everything needed for the
 // positions UI and Stage 5 performance analytics.
@@ -118,8 +119,9 @@ export function getPositions() {
       // Informational codes (>= 1000) are noise — let them through.
       // Only real errors (< 1000) should reject the promise.
       if (code >= 1000) return;
-      // reqId for position errors is typically -1. We don't filter by reqId
-      // here because position errors aren't scoped to a request ID.
+      // reqPositions has no request ID, so its errors arrive as -1. Anything
+      // else is about an order or another request.
+      if (reqId >= 0) return;
       cleanup();
       try { api.cancelPositions(); } catch (_) {}
       reject(new Error(`getPositions: IB error [${code}] reqId=${reqId}: ${err?.message ?? err}`));
@@ -266,9 +268,6 @@ export async function getAccountSnapshot() {
 
 // ── getAccountPortfolioSnapshot ─────────────────────────────────────────────
 
-// How long to wait for reqManagedAccts()'s managedAccounts event.
-const MANAGED_ACCOUNTS_TIMEOUT_MS = 10_000;
-
 // How long to wait for reqAccountUpdates()'s accountDownloadEnd event.
 // Generous relative to the other timeouts here: the initial download
 // includes every account value and every portfolio row, not a single tag.
@@ -319,63 +318,12 @@ function safeNumber(n) {
 }
 
 /**
- * Resolve the active IBKR managed account ID without hard-coding it.
- * Paper trading is expected to return exactly one account; if IBKR ever
- * returns more (e.g. a Financial Advisor setup), the first is used.
- *
- * @returns {Promise<string>} Account ID, e.g. "DU1234567".
- */
-function getManagedAccount() {
-  const api = ibkr.getApi();
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      cleanup();
-      reject(new Error('getManagedAccount: timed out waiting for managedAccounts'));
-    }, MANAGED_ACCOUNTS_TIMEOUT_MS);
-
-    function onManagedAccounts(accountsList) {
-      if (settled) return;
-      cleanup();
-      const accounts = (accountsList || '').split(',').map(a => a.trim()).filter(Boolean);
-      if (accounts.length === 0) {
-        reject(new Error('getManagedAccount: managedAccounts event returned no accounts'));
-        return;
-      }
-      resolve(accounts[0]);
-    }
-
-    function onError(err, code, reqId) {
-      if (settled) return;
-      if (code >= 1000) return;
-      cleanup();
-      reject(new Error(`getManagedAccount: IB error [${code}] reqId=${reqId}: ${err?.message ?? err}`));
-    }
-
-    function cleanup() {
-      settled = true;
-      clearTimeout(timer);
-      api.removeListener(EventName.managedAccounts, onManagedAccounts);
-      api.removeListener(EventName.error, onError);
-    }
-
-    api.on(EventName.managedAccounts, onManagedAccounts);
-    api.on(EventName.error, onError);
-
-    api.reqManagedAccts();
-  });
-}
-
-/**
  * One-shot account + portfolio snapshot via reqAccountUpdates(), the IBKR
  * path that actually carries live per-position price/value/P&L and a
  * working account-level UnrealizedPnL/RealizedPnL (see file header for why
  * getAccountSummary() cannot provide these).
  *
- * Sequence: resolve the managed account → subscribe → collect
+ * Sequence: take the verified account → subscribe → collect
  * updateAccountValue + updatePortfolio events → accountDownloadEnd →
  * unsubscribe immediately → resolve. Listener cleanup and unsubscribe are
  * guaranteed on every exit path (resolve, reject, timeout) — this never
@@ -416,15 +364,15 @@ function getManagedAccount() {
  *   }
  */
 export async function getAccountPortfolioSnapshot() {
-  const account = await getManagedAccount();
-  const api = ibkr.getApi();
+  const api = ibkr.getApi(); // throws unless the account has been verified
+  const account = ibkr.verifiedAccount;
 
   console.log(`[${now()}] IBKR: Fetching account portfolio snapshot for ${account}...`);
 
   const positionsByConId = new Map();
   const accountValues = {};
 
-  return new Promise((resolve, reject) => {
+  const snapshot = await new Promise((resolve, reject) => {
     let settled = false;
 
     const unsubscribe = () => {
@@ -494,6 +442,9 @@ export async function getAccountPortfolioSnapshot() {
     function onError(err, code, reqId) {
       if (settled) return;
       if (code >= 1000) return;
+      // reqAccountUpdates has no request ID, so its errors arrive as -1.
+      // Anything else is about an order or another request.
+      if (reqId >= 0) return;
       cleanup();
       unsubscribe();
       reject(new Error(`getAccountPortfolioSnapshot: IB error [${code}] reqId=${reqId}: ${err?.message ?? err}`));
@@ -515,4 +466,30 @@ export async function getAccountPortfolioSnapshot() {
 
     api.reqAccountUpdates(true, account);
   });
+
+  await assertComplete(api, account, snapshot);
+  return snapshot;
+}
+
+/**
+ * Reject a retrieval that ended without proving it was complete. "No position
+ * rows arrived" is not the same as "there are no positions", so zero needs
+ * agreement from a second, independent request.
+ */
+async function assertComplete(api, account, snapshot) {
+  const { accountValues, positions } = snapshot;
+  if (accountValues.NetLiquidation?.value == null) {
+    throw new Error('getAccountPortfolioSnapshot: finished without an account value; not trusted.');
+  }
+  if (positions.length === 0) {
+    if (Math.abs(accountValues.GrossPositionValue?.value ?? 0) > 0) {
+      throw new Error('getAccountPortfolioSnapshot: no positions received, but IBKR reports a position value.');
+    }
+    if ((await getPositions()).length > 0) {
+      throw new Error('getAccountPortfolioSnapshot: no positions received, but a second request found some.');
+    }
+  }
+  if (!ibkr.isVerified || ibkr.verifiedAccount !== account || ibkr.getApi() !== api) {
+    throw new Error('getAccountPortfolioSnapshot: the connection changed during retrieval.');
+  }
 }

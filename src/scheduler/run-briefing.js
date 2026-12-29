@@ -5,6 +5,8 @@ import { saveBriefing } from '../db/briefing.js';
 import { today, now } from '../utils/time.js';
 import { sendBriefingEmail } from '../agent/email.js';
 import { getDb } from '../db/schema.js';
+import { getCurrentPortfolio } from '../db/portfolio.js';
+import { getExpectedAccount } from '../config/account.js';
 import { getCachedInstrumentMetadataBySymbols } from '../ibkr/instruments.js';
 
 function extractLearnSection(text) {
@@ -15,9 +17,7 @@ function extractLearnSection(text) {
 
 try {
   const contextDb = getDb();
-  const positions = contextDb.prepare(
-    'SELECT symbol, position, avg_cost FROM positions WHERE snapshot_at = (SELECT MAX(snapshot_at) FROM positions)'
-  ).all();
+  const portfolio = getCurrentPortfolio(contextDb, getExpectedAccount());
   const recentBriefingRows = contextDb.prepare(
     'SELECT briefing_text FROM market_snapshots WHERE briefing_text IS NOT NULL ORDER BY date DESC LIMIT 7'
   ).all();
@@ -27,7 +27,7 @@ try {
 
   let instrumentMetadata = new Map();
   try {
-    const symbols = [...new Set([...positions.map(p => p.symbol), 'AAPL'])];
+    const symbols = [...new Set([...portfolio.positions.map(p => p.symbol), 'AAPL'])];
     instrumentMetadata = getCachedInstrumentMetadataBySymbols(symbols);
   } catch (err) {
     console.log(`[${now()}] Instruments: cached metadata lookup failed, falling back to tickers: ${err.message}`);
@@ -35,7 +35,7 @@ try {
 
   const snapshot = await getMarketSnapshot();
   await saveMarketSnapshot(snapshot);
-  const briefing = await generateBriefing(snapshot, positions, recentBriefings, instrumentMetadata);
+  const briefing = await generateBriefing(snapshot, portfolio, recentBriefings, instrumentMetadata);
   saveBriefing(today(), briefing);
   await sendBriefingEmail(today(), briefing);
 

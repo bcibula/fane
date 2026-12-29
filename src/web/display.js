@@ -152,3 +152,25 @@ export function briefingExcerpt(markdown, maxLength = 220) {
   const lastSpace = truncated.lastIndexOf(' ');
   return `${truncated.slice(0, lastSpace > 0 ? lastSpace : maxLength)}…`;
 }
+
+// Whole-unit money with its currency spelled out, so CAD account totals are
+// not mistaken for the USD prices shown beside them.
+export function formatMoneyWhole(value, currency) {
+  if (value == null) return '—';
+  const amount = Number(value).toLocaleString('en-US', { maximumFractionDigits: 0 });
+  return currency ? `${amount} ${currency}` : amount;
+}
+
+// Split order/trade rows into the current account and earlier ones. Rows from
+// different accounts are never shown in one list or totalled together.
+export function groupByAccount(rows, currentAccount) {
+  const previous = new Map();
+  const current = [];
+  for (const row of rows) {
+    if (currentAccount && row.account === currentAccount) { current.push(row); continue; }
+    const key = row.account ?? null;
+    if (!previous.has(key)) previous.set(key, []);
+    previous.get(key).push(row);
+  }
+  return { current, previous };
+}

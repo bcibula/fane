@@ -29,7 +29,9 @@ const UNSET_DOUBLE = 1.7976931348623157e308; // IBKR's unset-double sentinel
 
 function makeFakeApi() {
   const api = new EventEmitter();
-  api.reqManagedAccts = () => api.emit(EventName.managedAccounts, ACCOUNT);
+  // Zero positions must be confirmed by a second request; agree by default.
+  api.reqPositions = () => api.emit(EventName.positionEnd);
+  api.cancelPositions = () => {};
   api.reqAccountUpdates = () => {}; // overridden per test
   return api;
 }
@@ -37,12 +39,14 @@ function makeFakeApi() {
 function attach(api) {
   ibkr._api = api;
   ibkr._connected = true;
+  ibkr._verifiedAccount = ACCOUNT;
   ibkr._killed = false;
 }
 
 function detach() {
   ibkr._api = null;
   ibkr._connected = false;
+  ibkr._verifiedAccount = null;
 }
 
 function assertNoListenersLeft(api) {
@@ -110,6 +114,7 @@ test('positions with pos=0 are excluded; unset-sentinel numeric fields become nu
       { conId: 1, symbol: 'XYZ', secType: 'STK', currency: 'USD' },
       5, UNSET_DOUBLE, UNSET_DOUBLE, 10.00, UNSET_DOUBLE, 0, ACCOUNT
     );
+    api.emit(EventName.updateAccountValue, 'NetLiquidation', '1000.00', 'CAD', ACCOUNT);
     api.emit(EventName.accountDownloadEnd, ACCOUNT);
   };
   attach(api);
@@ -164,11 +169,7 @@ test('accountDownloadEnd timeout rejects, unsubscribes, and cleans up listeners'
   const pending = getAccountPortfolioSnapshot();
   const rejection = assert.rejects(pending, /timed out waiting for accountDownloadEnd/);
 
-  // getAccountPortfolioSnapshot() awaits getManagedAccount() before creating
-  // its own timer, so the setTimeout(ACCOUNT_UPDATES_TIMEOUT_MS) call lands a
-  // microtask after this function returns. Flush via a real macrotask (not
-  // mocked — only 'setTimeout' is) before advancing the mocked clock, or
-  // tick() fires before the timer it's meant to trigger even exists.
+  // Let any pending microtasks run before advancing the mocked clock.
   await new Promise((resolve) => setImmediate(resolve));
 
   t.mock.timers.tick(ACCOUNT_UPDATES_TIMEOUT_MS);
@@ -275,5 +276,82 @@ test('AccountReady=false for an unrelated account is ignored and does not distur
 
   assert.equal(snapshot.accountValues.NetLiquidation.value, 100000.00);
 
+  detach();
+});
+
+// ── Completeness: zero positions must be proved, never assumed ─────────────
+
+const emptyDownload = (api, extra = () => {}) => (subscribe) => {
+  if (!subscribe) return;
+  api.emit(EventName.updateAccountValue, 'NetLiquidation', '1000000.00', 'CAD', ACCOUNT);
+  extra();
+  api.emit(EventName.accountDownloadEnd, ACCOUNT);
+};
+
+test('zero positions is accepted when a second request agrees', async () => {
+  const api = makeFakeApi();
+  let confirmations = 0;
+  api.reqPositions = () => { confirmations++; api.emit(EventName.positionEnd); };
+  api.reqAccountUpdates = emptyDownload(api);
+  attach(api);
+  const snapshot = await getAccountPortfolioSnapshot();
+  assert.deepEqual(snapshot.positions, []);
+  assert.equal(confirmations, 1);
+  assertNoListenersLeft(api);
+  detach();
+});
+
+test('zero positions is rejected when a second request finds holdings', async () => {
+  const api = makeFakeApi();
+  api.reqPositions = () => {
+    api.emit(EventName.position, ACCOUNT, { symbol: 'AAPL', conId: 1 }, 10, 100);
+    api.emit(EventName.positionEnd);
+  };
+  api.reqAccountUpdates = emptyDownload(api);
+  attach(api);
+  await assert.rejects(getAccountPortfolioSnapshot(), /second request found some/);
+  detach();
+});
+
+test('zero positions is rejected when IBKR reports a position value', async () => {
+  const api = makeFakeApi();
+  api.reqAccountUpdates = emptyDownload(api, () =>
+    api.emit(EventName.updateAccountValue, 'GrossPositionValue', '5000', 'CAD', ACCOUNT));
+  attach(api);
+  await assert.rejects(getAccountPortfolioSnapshot(), /reports a position value/);
+  detach();
+});
+
+test('a download that ends without an account value is rejected', async () => {
+  const api = makeFakeApi();
+  api.reqAccountUpdates = (subscribe) => { if (subscribe) api.emit(EventName.accountDownloadEnd, ACCOUNT); };
+  attach(api);
+  await assert.rejects(getAccountPortfolioSnapshot(), /without an account value/);
+  detach();
+});
+
+test('losing the connection while confirming zero positions rejects the snapshot', async () => {
+  const api = makeFakeApi();
+  api.reqPositions = () => { ibkr._verifiedAccount = null; api.emit(EventName.positionEnd); };
+  api.reqAccountUpdates = emptyDownload(api);
+  attach(api);
+  await assert.rejects(getAccountPortfolioSnapshot(), /connection changed|not been verified/);
+  detach();
+});
+
+test('an order rejection arriving mid-download does not fail the portfolio request', async () => {
+  const api = makeFakeApi();
+  api.reqAccountUpdates = emptyDownload(api, () =>
+    api.emit(EventName.error, new Error('Order rejected'), 201, 5));
+  attach(api);
+  await assert.doesNotReject(getAccountPortfolioSnapshot());
+  detach();
+});
+
+test('an unverified connection cannot read the portfolio', async () => {
+  const api = makeFakeApi();
+  attach(api);
+  ibkr._verifiedAccount = null;
+  await assert.rejects(getAccountPortfolioSnapshot(), /not been verified/);
   detach();
 });

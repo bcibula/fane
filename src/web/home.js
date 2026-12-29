@@ -25,10 +25,38 @@ function expectedBriefingNotes(dateOnly) {
 
 // db: an open better-sqlite3 database handle (caller owns open/close).
 // easternState: the shape returned by easternNow() — { date, hour, isWeekday, ... }.
-export function evaluateHomeAttention(db, easternState) {
+// ibkrState (optional): { accountProblem, account } from the connection.
+export function evaluateHomeAttention(db, easternState, ibkrState = {}) {
   const items = [];
   const failedChecks = [];
   let briefingSkipped = false;
+
+  // ── IBKR account refused ─────────────────────────────────────────────
+  if (ibkrState.accountProblem) {
+    items.push({ type: 'ibkr_account', message: `IBKR is blocked: ${ibkrState.accountProblem}`, href: '/positions' });
+  }
+
+  // ── Orders with no final outcome ─────────────────────────────────────
+  // Fane's orders are good for one trading day. Four days covers a long
+  // weekend; past that, something was missed and a human should look.
+  if (ibkrState.account) {
+    try {
+      const n = db.prepare(`
+        SELECT COUNT(*) AS n FROM orders
+        WHERE account = ? AND status IN ('pending', 'submitted')
+          AND julianday('now') - julianday(COALESCE(submitted_at, approved_at)) > 4
+      `).get(ibkrState.account).n;
+      if (n > 0) {
+        items.push({
+          type: 'unresolved_orders',
+          message: `${n} order${n === 1 ? ' has' : 's have'} no confirmed outcome — check IBKR`,
+          href: '/trades'
+        });
+      }
+    } catch (err) {
+      failedChecks.push({ type: 'unresolved_orders', error: err.message });
+    }
+  }
 
   // ── Pending signals ──────────────────────────────────────────────────
   try {

@@ -5,11 +5,15 @@ import { marked } from 'marked';
 import { now, easternNow } from '../utils/time.js';
 import Anthropic from '@anthropic-ai/sdk';
 import ibkr from '../ibkr/connection.js';
-import { getAccountPortfolioSnapshot } from '../ibkr/account.js';
+import { refreshPortfolio } from '../ibkr/refresh.js';
+import { recordApproval, ApprovalError } from '../ibkr/approval.js';
+import { getCurrentPortfolio } from '../db/portfolio.js';
+import { getExpectedAccount, isTradingEnabled } from '../config/account.js';
 import { resolveInstrumentMetadata, describeSecurityType, getCachedInstrumentMetadataBySymbols } from '../ibkr/instruments.js';
 import {
   formatDateOnly, formatMarketDate, formatOrderType, formatTimestamp, briefingExcerpt,
-  attentionCheckedAtMessage, attentionUndeterminedMessage, attentionPartialCaveat, attentionRenderState
+  attentionCheckedAtMessage, attentionUndeterminedMessage, attentionPartialCaveat, attentionRenderState,
+  formatMoneyWhole, groupByAccount
 } from './display.js';
 import { evaluateHomeAttention } from './home.js';
 import { submitOrder } from '../ibkr/orders.js';
@@ -17,7 +21,9 @@ import { escHtml } from './html-escape.js';
 config();
 
 const app = express();
-const PORT = 3000;
+// FANE_PORT and FANE_HOST are for tests only.
+const PORT = Number(process.env.FANE_PORT ?? 3000);
+const LISTEN_HOST = process.env.FANE_HOST ?? '0.0.0.0';
 app.use(express.json());
 
 ibkr.connect();
@@ -371,8 +377,12 @@ function navHtml(current = '') {
   // order-capability. Never show an unqualified "Connected" — always
   // qualify it with the current responsiveness state.
   let dotColor, dotLabel;
-  if (killed) {
+  if (ibkr.accountProblem) {
+    dotColor = '#e53e3e'; dotLabel = 'Blocked — account check failed';
+  } else if (killed) {
     dotColor = '#e53e3e'; dotLabel = 'KILLED';
+  } else if (connected && !ibkr.isVerified) {
+    dotColor = '#f0a500'; dotLabel = 'Connected (account unverified)';
   } else if (!connected) {
     dotColor = '#e53e3e'; dotLabel = 'Disconnected';
   } else if (apiState === 'responsive') {
@@ -382,6 +392,7 @@ function navHtml(current = '') {
   } else {
     dotColor = '#f0a500'; dotLabel = 'Connected (API unverified)';
   }
+  if (!isTradingEnabled()) dotLabel += ' · trading disabled';
 
   const pages = [
     ['/',          'Home'],
@@ -601,49 +612,6 @@ function pageShell(title, current, body) {
 </html>`;
 }
  
-// Persist a position + account snapshot to the DB.
-// Called by GET /positions on each successful IBKR fetch. Snapshot shape is
-// from getAccountPortfolioSnapshot() (src/ibkr/account.js) — accountValues
-// keyed by IBKR account-value tag, positions carrying live market
-// price/value/P&L alongside cost-basis fields.
-function persistAccountSnapshot(snapshot) {
-  const db = getDb();
-  try {
-    const v = snapshot.accountValues;
-    db.prepare(`
-      INSERT INTO account_snapshots
-        (snapshot_at, net_liquidation, total_cash, buying_power, available_funds,
-         unrealized_pnl, realized_pnl, gross_position_value, currency)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      snapshot.fetchedAt,
-      v.NetLiquidation?.value     ?? null,
-      v.TotalCashValue?.value     ?? null,
-      v.BuyingPower?.value        ?? null,
-      v.AvailableFunds?.value     ?? null,
-      v.UnrealizedPnL?.value      ?? null,
-      v.RealizedPnL?.value        ?? null,
-      v.GrossPositionValue?.value ?? null,
-      v.NetLiquidation?.currency  ?? 'USD'
-    );
-    for (const p of snapshot.positions) {
-      db.prepare(`
-        INSERT INTO positions
-          (snapshot_at, account, symbol, sec_type, currency, exchange,
-           con_id, position, avg_cost, market_value, unrealized_pnl)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        snapshot.fetchedAt, p.account, p.symbol, p.secType,
-        p.currency, p.exchange, p.conId, p.position, p.avgCost,
-        p.marketValue, p.unrealizedPnl
-      );
-    }
-  } finally {
-    db.close();
-  }
-}
- 
-
 // ── Routes ───────────────────────────────────────────────────────────────────
 
 // ── GET / (Home) ────────────────────────────────────────────────────────────
@@ -669,19 +637,18 @@ app.get('/', (req, res) => {
   const db = getDb();
 
   const en = easternNow();
-  const attention = evaluateHomeAttention(db, en);
+  const attention = evaluateHomeAttention(db, en, {
+    accountProblem: ibkr.accountProblem, account: getExpectedAccount()
+  });
 
   const latestBriefing = db.prepare(`
     SELECT date, briefing_text FROM market_snapshots ORDER BY date DESC LIMIT 1
   `).get();
 
-  const latestAccount = db.prepare(`
-    SELECT snapshot_at, net_liquidation, total_cash, unrealized_pnl
-    FROM account_snapshots ORDER BY snapshot_at DESC LIMIT 1
-  `).get();
-  const positionCount = latestAccount
-    ? db.prepare(`SELECT COUNT(*) AS n FROM positions WHERE snapshot_at = ?`).get(latestAccount.snapshot_at).n
-    : 0;
+  // Current account only. An earlier account's figures are never shown here,
+  // even when nothing has been recorded for the current one yet.
+  const portfolio = getCurrentPortfolio(db, getExpectedAccount());
+  const latestAccount = portfolio.snapshot;
 
   db.close();
 
@@ -733,10 +700,7 @@ app.get('/', (req, res) => {
     </div>` : `<div class="empty-state">No briefings yet. Check back after 9am ET on a weekday.</div>`;
 
   // ── Portfolio ─────────────────────────────────────────────────────────
-  function fmtWhole(val) {
-    if (val == null) return '—';
-    return '$' + Number(val).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
-  }
+  const fmtWhole = (val) => formatMoneyWhole(val, latestAccount.currency);
   function pnlStyle(val) {
     if (val == null) return '';
     return `color:${val >= 0 ? '#1a7f3c' : '#b91c1c'};font-weight:600;`;
@@ -747,10 +711,10 @@ app.get('/', (req, res) => {
       <div class="stat"><div class="stat-label">Net Liquidation</div><div class="stat-value">${fmtWhole(latestAccount.net_liquidation)}</div></div>
       <div class="stat"><div class="stat-label">Cash</div><div class="stat-value">${fmtWhole(latestAccount.total_cash)}</div></div>
       <div class="stat"><div class="stat-label">Unrealized P&amp;L</div><div class="stat-value" style="${pnlStyle(latestAccount.unrealized_pnl)}">${fmtWhole(latestAccount.unrealized_pnl)}</div></div>
-      <div class="stat"><div class="stat-label">Positions</div><div class="stat-value">${positionCount}</div></div>
+      <div class="stat"><div class="stat-label">Positions</div><div class="stat-value">${portfolio.positions.length}</div></div>
     </div>
-    <p class="meta">Last recorded ${formatTimestamp(latestAccount.snapshot_at)} · <a href="/positions" style="color:var(--text-dim);">see live positions →</a></p>
-  ` : `<div class="empty-state">No portfolio snapshot recorded yet. Visit Positions to fetch one.</div>`;
+    <p class="meta">Paper account ${escHtml(latestAccount.account)} · last recorded ${formatTimestamp(latestAccount.snapshot_at)} · <a href="/positions" style="color:var(--text-dim);">see live positions →</a></p>
+  ` : `<div class="empty-state">No portfolio recorded yet for the current paper account. Visit Positions to fetch one once IBKR is connected.</div>`;
 
   const body = `
     <h1>Home</h1>
@@ -1193,12 +1157,12 @@ app.get('/signals', (req, res) => {
 // If IBKR is disconnected, renders a clear disconnected state.
  
 app.get('/positions', async (req, res) => {
-  if (!ibkr.isConnected) {
+  if (!ibkr.isVerified) {
     const body = `
       <h1>Positions</h1>
       <div class="card" style="text-align:center;padding:48px;">
         <div style="font-size:14px;color:#888;margin-bottom:12px;">
-          IBKR not connected. IB Gateway may still be starting up.
+          ${escHtml(ibkr.accountProblem ?? 'IBKR not connected. IB Gateway may still be starting up.')}
         </div>
         <a href="/positions" style="font-size:13px;color:#555;">Refresh ↺</a>
       </div>`;
@@ -1207,8 +1171,7 @@ app.get('/positions', async (req, res) => {
  
   let snapshot;
   try {
-    snapshot = await getAccountPortfolioSnapshot();
-    persistAccountSnapshot(snapshot);
+    snapshot = await refreshPortfolio();
   } catch (err) {
     console.error(`[${now()}] /positions fetch error:`, err.message);
     const body = `
@@ -1243,12 +1206,6 @@ app.get('/positions', async (req, res) => {
       minimumFractionDigits: dec,
       maximumFractionDigits: dec
     });
-  }
-
-  // Whole-dollar formatting for the top summary cards only — the positions
-  // table below keeps fmt()'s full precision.
-  function fmtWhole(val) {
-    return fmt(val, 0);
   }
 
   function fmtSigned(val, dec = 2) {
@@ -1293,11 +1250,11 @@ app.get('/positions', async (req, res) => {
 
   const summaryRow = `
     <div class="stat-row">
-      ${statCard('Net Liquidation', '$' + fmtWhole(v.NetLiquidation?.value), 'netLiq')}
-      ${statCard('Cash', '$' + fmtWhole(v.TotalCashValue?.value), 'cash')}
-      ${statCard('Buying Power', '$' + fmtWhole(v.BuyingPower?.value), 'buying')}
-      ${statCard('Unrealized P&amp;L', '$' + fmtWhole(v.UnrealizedPnL?.value), 'unrealized', pnlStyle(v.UnrealizedPnL?.value))}
-      ${statCard('Realized P&amp;L', '$' + fmtWhole(v.RealizedPnL?.value), 'realized', pnlStyle(v.RealizedPnL?.value))}
+      ${statCard('Net Liquidation', formatMoneyWhole(v.NetLiquidation?.value, v.NetLiquidation?.currency), 'netLiq')}
+      ${statCard('Cash', formatMoneyWhole(v.TotalCashValue?.value, v.TotalCashValue?.currency), 'cash')}
+      ${statCard('Buying Power', formatMoneyWhole(v.BuyingPower?.value, v.BuyingPower?.currency), 'buying')}
+      ${statCard('Unrealized P&amp;L', formatMoneyWhole(v.UnrealizedPnL?.value, v.UnrealizedPnL?.currency), 'unrealized', pnlStyle(v.UnrealizedPnL?.value))}
+      ${statCard('Realized P&amp;L', formatMoneyWhole(v.RealizedPnL?.value, v.RealizedPnL?.currency), 'realized', pnlStyle(v.RealizedPnL?.value))}
     </div>`;
 
   function positionRow(p) {
@@ -1353,12 +1310,18 @@ app.get('/positions', async (req, res) => {
  
 app.get('/trades', (req, res) => {
   const db = getDb();
-  const orders = db.prepare(`
-    SELECT o.* FROM orders o ORDER BY o.created_at DESC LIMIT 50
-  `).all();
-  const trades = db.prepare(`
-    SELECT * FROM trades ORDER BY entry_date DESC LIMIT 50
-  `).all();
+  // 50 most recent per account, so new activity never hides older accounts.
+  const recentPerAccount = (table, dateColumn) => {
+    const rows = db.prepare(`SELECT * FROM ${table} ORDER BY ${dateColumn} DESC`).all();
+    const seen = new Map();
+    return rows.filter(r => {
+      const n = (seen.get(r.account) ?? 0) + 1;
+      seen.set(r.account, n);
+      return n <= 50;
+    });
+  };
+  const orders = recentPerAccount('orders', 'created_at');
+  const trades = recentPerAccount('trades', 'entry_date');
   db.close();
 
   // Cache-only instrument names for these ticker-only rows — never a live
@@ -1416,10 +1379,8 @@ app.get('/trades', (req, res) => {
   const emptyRow = (cols, msg) =>
     `<tr><td colspan="${cols}" style="text-align:center;color:#999;padding:28px 0;">${msg}</td></tr>`;
 
-  const body = `
-    <h1>Trades</h1>
-    <p class="meta">Orders and trade records</p>
-
+  function section(orderRows, tradeRows) {
+    return `
     <h2>Orders</h2>
     <div class="card" style="padding:0;overflow:hidden;">
       <table>
@@ -1427,7 +1388,7 @@ app.get('/trades', (req, res) => {
           <th>Instrument</th><th>Direction</th><th>Shares</th><th>Type</th><th>Status</th><th>Fill Price</th><th>Approved</th>
         </tr></thead>
         <tbody>
-          ${orders.length > 0 ? orders.map(orderRow).join('') : emptyRow(7, 'No orders yet.')}
+          ${orderRows.length > 0 ? orderRows.map(orderRow).join('') : emptyRow(7, 'No orders yet.')}
         </tbody>
       </table>
     </div>
@@ -1439,10 +1400,27 @@ app.get('/trades', (req, res) => {
           <th>Instrument</th><th>Direction</th><th>Shares</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Entry Date</th>
         </tr></thead>
         <tbody>
-          ${trades.length > 0 ? trades.map(tradeRow).join('') : emptyRow(7, 'No trade records yet.')}
+          ${tradeRows.length > 0 ? tradeRows.map(tradeRow).join('') : emptyRow(7, 'No trade records yet.')}
         </tbody>
       </table>
     </div>`;
+  }
+
+  // Each account stands alone: an earlier account's results are not carried
+  // into the current one.
+  const currentAccount = getExpectedAccount();
+  const o = groupByAccount(orders, currentAccount);
+  const t = groupByAccount(trades, currentAccount);
+  const previousAccounts = [...new Set([...o.previous.keys(), ...t.previous.keys()])];
+
+  const body = `
+    <h1>Trades</h1>
+    <p class="meta">Orders and trade records${currentAccount ? ` · paper account ${escHtml(currentAccount)}` : ''}</p>
+    ${currentAccount ? section(o.current, t.current) : ''}
+    ${previousAccounts.map(account => `
+      <h1 style="margin-top:40px;">${account ? `Previous account ${escHtml(account)}` : 'Account not recorded'}</h1>
+      <p class="meta">Historical record. Results are not comparable with the current account.</p>
+      ${section(o.previous.get(account) ?? [], t.previous.get(account) ?? [])}`).join('')}`;
 
   res.send(pageShell('Trades', '/trades', body));
 });
@@ -1455,86 +1433,22 @@ app.get('/trades', (req, res) => {
 // Counter-argument is required — approval without it is rejected at the API level.
  
 app.post('/api/signals/:id/approve', (req, res) => {
-  const { counter_argument, conviction_level, quantity, human_note } = req.body;
   const signalId = parseInt(req.params.id, 10);
- 
-  // Validate — these checks mirror the UI validation and enforce at the API level
-  if (!counter_argument?.trim()) {
-    return res.status(400).json({ error: 'Counter-argument is required.' });
-  }
-  if (!['low', 'medium', 'high'].includes(conviction_level)) {
-    return res.status(400).json({ error: 'Conviction level must be low, medium, or high.' });
-  }
-  if (!quantity || Number(quantity) < 1) {
-    return res.status(400).json({ error: 'Quantity must be a positive number.' });
-  }
- 
   const db = getDb();
   try {
-    const signal = db.prepare('SELECT * FROM signals WHERE id = ?').get(signalId);
-    if (!signal) {
-      return res.status(404).json({ error: 'Signal not found.' });
-    }
-    if (signal.status !== 'pending') {
-      return res.status(409).json({ error: `Signal is already ${signal.status}.` });
-    }
- 
-    const approvedAt = now();
- 
-    // Update signal record
-    db.prepare(`
-      UPDATE signals
-      SET status = 'approved', acted_on = 1, acted_on_at = ?,
-          counter_argument = ?, conviction_level = ?, human_note = ?
-      WHERE id = ?
-    `).run(
-      approvedAt,
-      counter_argument.trim(),
-      conviction_level,
-      human_note?.trim() || null,
-      signalId
-    );
- 
-    // Create order record — status 'pending' until orders.js submits to IBKR
-    // counter_argument NOT NULL constraint enforced at the schema level (schema.js)
-    const result = db.prepare(`
-      INSERT INTO orders
-        (signal_id, ticker, direction, order_type, quantity,
-         counter_argument, conviction_level, human_note,
-         approved_at, status, created_at)
-      VALUES (?, ?, ?, 'MKT', ?, ?, ?, ?, ?, 'pending', ?)
-    `).run(
-      signalId,
-      signal.ticker,
-      signal.direction,
-      Number(quantity),
-      counter_argument.trim(),
-      conviction_level,
-      human_note?.trim() || null,
-      approvedAt,
-      now()
-    );
- 
-    const orderId = result.lastInsertRowid;
- 
-    // Inaction and action logged the same way — Principle 4
-    db.prepare(`
-      INSERT INTO agent_log (run_at, run_type, status, notes)
-      VALUES (?, 'signal_approval', 'approved', ?)
-    `).run(
-      now(),
-      `Signal ${signalId} approved — ${signal.ticker} ${signal.direction} x${quantity} — order ${orderId} queued`
-    );
- 
-    // Submit to IBKR — non-blocking. The order row is already written.
-    // If submission fails, the error is logged and the order stays visible
-    // in /trades with status='error'. The human can investigate from there.
+    const orderId = recordApproval(db, ibkr, signalId, req.body);
+
+    // Non-blocking: the order row is already written, and submitOrder records
+    // its own failure on that row, so it stays visible in /trades.
     submitOrder(orderId).catch(err => {
       console.error(`[${now()}] Approve: submitOrder failed for order ${orderId}:`, err.message);
     });
-    
+
     res.json({ success: true, order_id: orderId });
   } catch (err) {
+    if (err instanceof ApprovalError) {
+      return res.status(err.httpStatus).json({ error: err.message });
+    }
     console.error(`[${now()}] /api/signals/${signalId}/approve error:`, err.message);
     res.status(500).json({ error: 'Approval failed: ' + err.message });
   } finally {
@@ -1613,6 +1527,6 @@ app.post('/api/kill', (req, res) => {
 // by Hetzner Cloud Firewall, not by service-level interface binding.
 // If Fane ever migrates to a host without a managed firewall, lock this
 // down to 127.0.0.1 and use SSH tunneling or Tailscale serve for remote access.
-app.listen(PORT, '0.0.0.0', () => {
+export const server = app.listen(PORT, LISTEN_HOST, () => {
   console.log('Fane web server running on port ' + PORT);
 });

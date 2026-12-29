@@ -4,6 +4,8 @@ import { generateBriefing } from '../agent/briefing.js';
 import { saveMarketSnapshot } from '../db/market.js';
 import { saveBriefing } from '../db/briefing.js';
 import { getDb } from '../db/schema.js';
+import { getCurrentPortfolio } from '../db/portfolio.js';
+import { getExpectedAccount } from '../config/account.js';
 import { now, today } from '../utils/time.js';
 import { sendBriefingEmail } from '../agent/email.js';
 
@@ -23,7 +25,10 @@ async function runDailyBriefing() {
     const snapshot = await getMarketSnapshot();
     await saveMarketSnapshot(snapshot);
     
-    const briefing = await generateBriefing(snapshot);
+    const contextDb = getDb();
+    const portfolio = getCurrentPortfolio(contextDb, getExpectedAccount());
+    contextDb.close();
+    const briefing = await generateBriefing(snapshot, portfolio);
 
     saveBriefing(today(), briefing);
 

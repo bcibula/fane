@@ -27,7 +27,10 @@ Check logs (production):
 journalctl -u fane.service -f
 ```
 
-There is no test suite. The verify loop is manual: run the relevant script, check console output and DB state.
+Tests use fake IBKR connections and temporary databases, never the real ones:
+```bash
+npm test
+```
 
 ## Architecture
 
@@ -67,6 +70,16 @@ Passing a signal is logged identically to approving one (Principle 4: inaction i
 `src/ibkr/connection.js` exports a singleton `ibkr`. It is imported by `server.js` and called `ibkr.connect()` once at startup. All other IBKR modules (`account.js`, `orders.js`) call `ibkr.getApi()`.
 
 Kill token (`ibkr.kill(reason)`) is absolute — no reconnect without process restart. Accessible from the UI via the Kill button in the nav.
+
+### Account identity
+
+- `FANE_IBKR_ACCOUNT` (in `.env`, never committed) names the one paper account Fane may use. `connection.js` compares it with IBKR's own account list on every connection; `getApi()` throws until it matches exactly, and any mismatch fires the kill token.
+- `FANE_TRADING_ENABLED` must be exactly `true` for orders to be approved or sent. SELL is always blocked until trade closing exists (`src/ibkr/trading-guard.js`).
+- IBKR order IDs repeat across accounts. Never look an order up by `ibkr_order_id` alone; `src/ibkr/order-events.js` matches account, client and every other identifier an event carries.
+- `account_source` is `recorded` (written by Fane), `derived` or `inferred` (historical). Triggers make historical orders, trades and their signals read-only, except `trades.post_mortem` and `trades.outcome`.
+- Read holdings through `getCurrentPortfolio()`. Its `unknown` state must never be shown as zero.
+- Existing databases are migrated only by running `scripts/migrate-account-identity.js` (dry run unless `--apply`). Fane will not connect to IBKR until that is done.
+- Gateway logins follow `infra/CONTROLLED_LOGIN.md`.
 
 ### Web UI routes
 

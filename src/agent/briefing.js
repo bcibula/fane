@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { config } from 'dotenv';
 import { formatInstrumentLabel } from '../ibkr/instruments.js';
 import { formatMarketDate } from '../web/display.js';
+import { describePortfolio } from '../db/portfolio.js';
 
 config();
 
@@ -13,10 +14,10 @@ function labelFor(symbol, instrumentMetadata) {
   return formatInstrumentLabel(symbol, instrumentMetadata.get(String(symbol ?? '').trim().toUpperCase()));
 }
 
-export async function generateBriefing(snapshot, positions = [], recentBriefings = [], instrumentMetadata = new Map()) {
-  const positionsText = positions.length > 0
-    ? positions.map(p => `- ${labelFor(p.symbol, instrumentMetadata)}: ${p.position} shares @ avg $${p.avg_cost}`).join('\n')
-    : 'No open positions.';
+export async function generateBriefing(snapshot, portfolio, recentBriefings = [], instrumentMetadata = new Map()) {
+  // `portfolio` comes from getCurrentPortfolio(). Omitted or unknown is
+  // reported as unknown, never as empty.
+  const portfolioText = describePortfolio(portfolio, s => labelFor(s, instrumentMetadata));
 
   const recentTopicsText = recentBriefings.length > 0
     ? recentBriefings.map((t, i) => `${i + 1}. ${t}`).join('\n')
@@ -35,8 +36,7 @@ Your default is always no action. Action requires clear justification.
 Always present the counter-argument before any recommendation.
 
 The investor is Canadian, early in their market education, paper trading US equities.
-Current paper positions:
-${positionsText}
+${portfolioText}
 Explain why things moved, not just that they did.
 Use plain language. Define any term that a beginner might not know.
 When an instrument is supplied as "Name (TICKER)", use that full form on its first meaningful mention and the ticker alone afterward. If only a ticker is supplied, use the ticker — never invent a name.

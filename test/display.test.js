@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   formatOrderType, formatDateOnly, formatMarketDate,
-  formatTimestamp, briefingExcerpt,
+  formatTimestamp, briefingExcerpt, formatMoneyWhole, groupByAccount,
   attentionCheckedAtMessage, attentionUndeterminedMessage, attentionPartialCaveat, attentionRenderState
 } from '../src/web/display.js';
 
@@ -167,4 +167,18 @@ test('attentionRenderState: items present AND a failed check -> items_partial (k
     }),
     'items_partial'
   );
+});
+
+test('formatMoneyWhole states the currency and never invents a value', () => {
+  assert.equal(formatMoneyWhole(1000000.4, 'CAD'), '1,000,000 CAD');
+  assert.equal(formatMoneyWhole(0, 'CAD'), '0 CAD');
+  assert.equal(formatMoneyWhole(null, 'CAD'), '—');
+});
+
+test('groupByAccount never treats another or unknown account as current', () => {
+  const rows = [{ account: 'A' }, { account: 'B' }, { account: null }];
+  const known = groupByAccount(rows, 'B');
+  assert.deepEqual(known.current, [rows[1]]);
+  assert.deepEqual([...known.previous.keys()], ['A', null]);
+  assert.deepEqual(groupByAccount(rows, null).current, []);
 });

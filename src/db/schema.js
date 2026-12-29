@@ -14,6 +14,9 @@
  *
  * Both are called from src/db/init.js at startup.
  *
+ * Account identity (which IBKR account an order, trade or snapshot belongs to)
+ * lives in src/db/account-schema.js.
+ *
  * Table inventory:
  *   Stage 1 (existing):
  *     market_snapshots    — daily market data and briefing text
@@ -36,15 +39,23 @@
 import Database from 'better-sqlite3';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { applyAccountSchema } from './account-schema.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DB_PATH   = path.join(__dirname, '../../data/fane.db');
 
+// FANE_DB_PATH is for tests and migration rehearsal only. Never set it in
+// production.
+const dbPath = () => process.env.FANE_DB_PATH || DB_PATH;
+
 // ── Connection ─────────────────────────────────────────────────────────────────
 
 export function getDb() {
-  const db = new Database(DB_PATH);
+  const db = new Database(dbPath());
   db.pragma('journal_mode = WAL');
+  // Without this, INSERT OR REPLACE deletes rows without firing the delete
+  // triggers that protect historical records.
+  db.pragma('recursive_triggers = ON');
   return db;
 }
 
@@ -52,6 +63,7 @@ export function getDb() {
 
 export function initDb() {
   const db = getDb();
+  const isNew = !db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'orders'`).get();
 
   db.exec(`
 
@@ -258,6 +270,10 @@ export function initDb() {
     );
 
   `);
+
+  // Existing databases get account identity from
+  // scripts/migrate-account-identity.js, never automatically.
+  if (isNew) applyAccountSchema(db);
 
   console.log('Fane database initialized.');
   db.close();

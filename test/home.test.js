@@ -138,3 +138,26 @@ test('7. Known item survives another failed check (approved Attention contract)'
   assert.ok(result.failedChecks[0].error, 'expected an error message on the failed check');
   db.close();
 });
+
+test('8. A refused IBKR account is reported', () => {
+  const db = makeDb();
+  const result = evaluateHomeAttention(db, SATURDAY_AFTER_10, { accountProblem: 'Wrong IBKR account.', account: null });
+  assert.deepEqual(result.items.map(i => i.type), ['ibkr_account']);
+  db.close();
+});
+
+test('9. Old unresolved orders are reported for the current account only', () => {
+  const db = makeDb();
+  db.exec(`CREATE TABLE orders (account TEXT, status TEXT, submitted_at TEXT, approved_at TEXT)`);
+  const add = db.prepare(`INSERT INTO orders VALUES (?, ?, ?, ?)`);
+  const recent = new Date().toISOString();
+  add.run('NEW', 'submitted', recent, recent);
+  add.run('NEW', 'filled', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+  add.run('OLD', 'submitted', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+  const check = () => evaluateHomeAttention(db, SATURDAY_AFTER_10, { account: 'NEW' }).items;
+  assert.deepEqual(check(), []);
+  add.run('NEW', 'submitted', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+  add.run('NEW', 'pending', null, '2026-01-01T00:00:00Z');
+  assert.match(check()[0].message, /2 orders have no confirmed outcome/);
+  db.close();
+});

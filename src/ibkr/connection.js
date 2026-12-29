@@ -43,23 +43,37 @@
  *  - Responsiveness is reset to 'unknown' whenever the heartbeat stops
  *    (disconnect, kill, or a fresh reconnect) — it is never assumed good
  *    just because a new transport session opened.
+ *
+ * Account verification:
+ *  - A transport connection says nothing about WHICH account IB Gateway is
+ *    logged in to. Live and paper share one login, so this is checked on
+ *    every connection: IBKR's managed-account list must contain exactly one
+ *    account, equal to FANE_IBKR_ACCOUNT.
+ *  - Until then getApi() throws and 'connected' is not announced, so nothing
+ *    can read or write through the connection.
+ *  - Any other list, at any time, fires the kill token.
  */
 
 import { IBApi, EventName } from '@stoqey/ib';
 import { now } from '../utils/time.js';
 import { getDb } from '../db/schema.js';
+import { isAccountSchemaReady } from '../db/account-schema.js';
+import { getExpectedAccount, maskAccount } from '../config/account.js';
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 const HOST              = '127.0.0.1';
 const PORT              = 4002;
-const CLIENT_ID         = 1;
+export const CLIENT_ID  = 1;
 const RECONNECT_DELAY_BASE_MS = 5_000;   // 5s base — multiplied by attempt#
 const MAX_RECONNECT_ATTEMPTS  = 10;
 
 // Heartbeat: keeps IB Gateway from dropping an idle connection (unchanged
 // cadence) and, since 2026-08-07, verifies the round trip actually
 // completes rather than just issuing the write.
+// How long IBKR has to report its account list after connecting.
+const ACCOUNT_VERIFY_TIMEOUT_MS     = 10_000;
+
 const HEARTBEAT_INTERVAL_MS         = 60_000;
 const HEARTBEAT_RESPONSE_TIMEOUT_MS = 10_000; // well under the 60s cadence and
                                                // the 15s data-request timeout in
@@ -85,10 +99,38 @@ function logToDb(status, notes, error = null) {
   }
 }
 
+// Reasons not to open a connection at all. Returns null when clear.
+function connectionPreflight() {
+  if (!getExpectedAccount()) {
+    return 'FANE_IBKR_ACCOUNT is missing or is not a paper account ID.';
+  }
+  let db;
+  try {
+    db = getDb();
+    if (!isAccountSchemaReady(db)) return 'The database has not been migrated for account identity.';
+  } catch (err) {
+    return `Database check failed: ${err.message}`;
+  } finally {
+    db?.close();
+  }
+  return null;
+}
+
 // ── IBKRConnection class ──────────────────────────────────────────────────────
 
 class IBKRConnection {
-  constructor() {
+  // Dependencies are injectable for tests only.
+  constructor({
+    createApi = () => new IBApi({ host: HOST, port: PORT, clientId: CLIENT_ID }),
+    preflight = connectionPreflight,
+    log = logToDb,
+  } = {}) {
+    this._createApi       = createApi;
+    this._preflight       = preflight;
+    this._log             = log;
+    this._verifiedAccount = null;   // set only after an exact account match
+    this._accountProblem  = null;   // why the account was refused, for the UI
+    this._verifyTimer     = null;
     this._api             = null;   // Current IBApi instance
     this._connected       = false;
     this._killed          = false;
@@ -130,6 +172,13 @@ class IBKRConnection {
       return;
     }
 
+    this._accountProblem = this._preflight();
+    if (this._accountProblem) {
+      console.error(`[${now()}] IBKR: Not connecting. ${this._accountProblem}`);
+      this._log('error', 'Connection refused by preflight', this._accountProblem);
+      return;
+    }
+
     this._createAndConnect();
   }
 
@@ -143,6 +192,7 @@ class IBKRConnection {
     const api = this._api;
     this._api = null;
     this._connected = false;
+    this._clearVerification();
     if (api) {
       try {
         api.disconnect();
@@ -167,7 +217,7 @@ class IBKRConnection {
     console.error(`[${now()}] *** IBKR KILL TOKEN FIRED ***`);
     console.error(`[${now()}] Reason: ${reason}`);
 
-    logToDb('killed', reason);
+    this._log('killed', reason);
 
     this._killed = true;
     this.disconnect();
@@ -186,6 +236,9 @@ class IBKRConnection {
     if (!this._connected || !this._api) {
       throw new Error('IBKR: Not connected. Call ibkr.connect() at startup.');
     }
+    if (!this._verifiedAccount) {
+      throw new Error('IBKR: Connected account has not been verified. No API access.');
+    }
     return this._api;
   }
 
@@ -193,6 +246,21 @@ class IBKRConnection {
    *  does not imply IB Gateway is responding to requests. See isApiResponsive. */
   get isConnected() {
     return this._connected && !this._killed;
+  }
+
+  /** True once the connected account has been matched exactly. */
+  get isVerified() {
+    return this.isConnected && this._verifiedAccount !== null;
+  }
+
+  /** The verified account ID, or null. */
+  get verifiedAccount() {
+    return this.isVerified ? this._verifiedAccount : null;
+  }
+
+  /** Why Fane refused the account or the connection, or null. */
+  get accountProblem() {
+    return this._accountProblem;
   }
 
   /** True if the kill token has been fired this session. */
@@ -234,18 +302,31 @@ class IBKRConnection {
 
   _createAndConnect() {
     // Always start fresh — never reuse a disconnected instance.
-    const api = new IBApi({ host: HOST, port: PORT, clientId: CLIENT_ID });
+    const api = this._createApi();
     this._api = api;
+    this._clearVerification();
+
+    // ── managedAccounts ──
+    // Sent by IBKR during connection setup, after the library has already
+    // emitted 'connected'. Stays attached so a later change is caught too.
+    api.on(EventName.managedAccounts, (list) => {
+      if (this._api !== api) return;
+      this._onManagedAccounts(api, list);
+    });
 
     // ── connected ──
     api.on(EventName.connected, () => {
       if (this._api !== api) return;
       this._connected   = true;
-      this._reconnectCount = 0;
       console.log(`[${now()}] IBKR: Connected to IB Gateway at ${HOST}:${PORT}.`);
-      logToDb('connected', `${HOST}:${PORT} clientId=${CLIENT_ID}`);
-      this._emit('connected', { host: HOST, port: PORT, at: now() });
-      this._startHeartbeat(api);
+      this._log('connected', `${HOST}:${PORT} clientId=${CLIENT_ID}`);
+      this._verifyTimer = setTimeout(() => {
+        if (this._api !== api || this._verifiedAccount) return;
+        console.error(`[${now()}] IBKR: No account list received. Dropping the connection.`);
+        this._log('error', 'Account verification timed out');
+        this.disconnect();
+        this._scheduleReconnect();
+      }, ACCOUNT_VERIFY_TIMEOUT_MS);
     });
 
     // ── disconnected ──
@@ -255,12 +336,13 @@ class IBKRConnection {
       // active generation.
       if (this._api !== api) return;
       this._clearHeartbeat();
+      this._clearVerification();
       const wasConnected = this._connected;
       this._connected = false;
 
       if (wasConnected) {
         console.log(`[${now()}] IBKR: Disconnected from IB Gateway.`);
-        logToDb('disconnected', 'Connection lost');
+        this._log('disconnected', 'Connection lost');
         this._emit('disconnected', { at: now() });
       }
 
@@ -282,7 +364,7 @@ class IBKRConnection {
 
       // Real error — console + DB.
       console.error(`[${now()}] IBKR ERROR [${code}] reqId=${reqId}: ${msg}`);
-      logToDb('error', `code=${code} reqId=${reqId}`, msg);
+      this._log('error', `code=${code} reqId=${reqId}`, msg);
 
       // Code 1100: IB reports connectivity to TWS/Gateway lost.
       // The disconnected event should also fire, but belt-and-suspenders.
@@ -297,9 +379,45 @@ class IBKRConnection {
       api.connect();
     } catch (err) {
       console.error(`[${now()}] IBKR: connect() threw:`, err.message);
-      logToDb('error', 'connect() threw on startup', err.message);
+      this._log('error', 'connect() threw on startup', err.message);
       this._scheduleReconnect();
     }
+  }
+
+  /**
+   * Compare IBKR's account list with the configured account. The list is
+   * comma-separated and must hold exactly one entry, the expected one.
+   */
+  _onManagedAccounts(api, list) {
+    const accounts = String(list ?? '').split(',').map(a => a.trim()).filter(Boolean);
+    const expected = getExpectedAccount();
+
+    if (!expected || accounts.length !== 1 || accounts[0] !== expected) {
+      const seen = accounts.length ? accounts.map(maskAccount).join(', ') : 'none';
+      this._accountProblem =
+        `Wrong IBKR account. Expected only ${maskAccount(expected)}, connected to: ${seen}.`;
+      this.kill(this._accountProblem);
+      return;
+    }
+    // The library emits 'connected' first. If that ever changed, the verify
+    // timeout would drop the connection rather than trust an early list.
+    if (this._verifiedAccount || !this._connected) return;
+
+    this._verifiedAccount = expected;
+    this._accountProblem = null;
+    clearTimeout(this._verifyTimer);
+    this._verifyTimer = null;
+    this._reconnectCount = 0;
+    console.log(`[${now()}] IBKR: Account ${maskAccount(expected)} verified.`);
+    this._log('verified', `Account ${maskAccount(expected)} matched exactly`);
+    this._startHeartbeat(api);
+    this._emit('connected', { host: HOST, port: PORT, at: now() });
+  }
+
+  _clearVerification() {
+    clearTimeout(this._verifyTimer);
+    this._verifyTimer = null;
+    this._verifiedAccount = null;
   }
 
   _scheduleReconnect() {
@@ -307,7 +425,7 @@ class IBKRConnection {
     if (this._reconnectCount >= MAX_RECONNECT_ATTEMPTS) {
       const msg = `Reconnect limit reached (${MAX_RECONNECT_ATTEMPTS} attempts). Entering slow retry (every 5 min).`;
       console.error(`[${now()}] IBKR: ${msg}`);
-      logToDb('error', msg);
+      this._log('error', msg);
       this._scheduleSlowRetry();
       return;
     }
