@@ -4,7 +4,7 @@
 # share one login, so anything other than exactly "paper" is refused.
 # Prints no credentials. Changes nothing.
 set -uo pipefail
-IBC_DIR="${IBC_DIR:-/opt/ibc}"
+IBC_DIR="${IBC_DIR:-/opt/ibc-3.24.2}"
 bad=0
 
 require_paper() { # file, key

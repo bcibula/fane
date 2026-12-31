@@ -141,3 +141,7 @@ test('retrying after a failure needs an explicit flag', () => {
 test('stop stops only the supervised gateway', () => {
   assert.equal(run(['stop']).stopped, true);
 });
+
+test('a gateway service that cannot start at boot (static) is accepted', () => {
+  assert.equal(run([], { enabled: 'static' }).code, 0);
+});

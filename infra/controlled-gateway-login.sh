@@ -11,7 +11,7 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export IBC_DIR="${IBC_DIR:-/opt/ibc}"
+export IBC_DIR="${IBC_DIR:-/opt/ibc-3.24.2}"
 FANE_ENV="${FANE_ENV:-/home/brad/fane/.env}"
 STATE_FILE="${STATE_FILE:-/var/lib/fane-gateway-login/last-attempt}"
 POLL_SECONDS="${POLL_SECONDS:-2}"
@@ -28,7 +28,8 @@ unit_off() { # unit: must be neither running nor set to start
   enabled="$(systemctl is-enabled "$1" 2>/dev/null)"
   # 'failed' is stopped: ibgateway reports it after an ordinary stop.
   [[ "$active" == inactive || "$active" == failed ]] || problem "$1 is ${active:-in an unknown state}."
-  [[ "$enabled" == disabled || "$enabled" == masked ]] || problem "$1 is ${enabled:-in an unknown state}, not disabled."
+  # 'static' has no [Install] section, so it cannot start at boot either.
+  [[ "$enabled" == disabled || "$enabled" == masked || "$enabled" == static ]] || problem "$1 is ${enabled:-in an unknown state}, not disabled."
 }
 
 check() {

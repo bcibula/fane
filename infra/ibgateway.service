@@ -1,0 +1,19 @@
+# Installed by infra/install-gateway-service.sh. See CONTROLLED_LOGIN.md.
+# One start is at most one login. Not enabled at boot, never restarted.
+[Unit]
+Description=IB Gateway 10.50 via IBC 3.24.2 (paper, read-only)
+# Wants, not Requires: restarting xvfb must not restart (and log in) this unit.
+Wants=xvfb.service
+After=network.target xvfb.service
+
+[Service]
+Type=simple
+User=root
+Environment=DISPLAY=:1
+Environment=IBC_DIR=/opt/ibc-3.24.2
+ExecStartPre=/usr/local/sbin/gateway-paper-check.sh
+ExecStartPre=/usr/bin/grep -qE "^ReadOnlyApi=yes[[:space:]]*$" /opt/ibc-3.24.2/config.ini
+ExecStartPre=/usr/bin/grep -qF "FANE: no automatic re-login" /opt/ibc-3.24.2/scripts/ibcstart.sh
+ExecStart=/opt/ibc-3.24.2/gatewaystart.sh -inline
+Restart=no
+TimeoutStopSec=30

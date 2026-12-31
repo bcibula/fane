@@ -15,8 +15,7 @@ login. So: one attempt, watched, then stop.
 ## Before
 1. Log in to the **paper** account in a browser. Clear any notice, password
    change or lockout there, and confirm the account ID.
-2. In `/opt/ibc/config.ini` set `TradingMode=paper` (it currently reads `pape`)
-   and `ReadOnlyApi=yes`.
+2. `/opt/ibc-3.24.2/config.ini` has `TradingMode=paper` and `ReadOnlyApi=yes`.
 3. The new Fane code is deployed, the database migrated, `FANE_IBKR_ACCOUNT` is
    set in `.env`, and `FANE_TRADING_ENABLED` is not `true`.
 4. `sudo systemctl stop fane.service` (the website is offline until step 3 below).
@@ -37,9 +36,18 @@ login. So: one attempt, watched, then stop.
 4. `sudo bash infra/controlled-gateway-login.sh stop`. It also ends by itself
    after one hour, so a later session drop cannot turn into overnight retries.
 
-## Before running the gateway permanently (separate approval)
-- Install `ibgateway.service.d/no-automatic-login.conf` and
-  `gateway-paper-check.sh`, so a failed login stays failed.
-- Install `needrestart-ibgateway.conf`, so upgrades do not restart it.
+## Permanent service
+`sudo bash infra/install-gateway-service.sh` installs it without starting it.
+
+- **One start is at most one login.** `Restart=no`, not enabled at boot, and not
+  restarted by package upgrades or with `xvfb`.
+- **IBC's own loop is removed.** After "Login failed", IBC 3.24.2 starts the
+  gateway and logs in again at once, for ever, inside one systemd start, so
+  `Restart=no` alone is not enough. The installer edits `ibcstart.sh`; the
+  service refuses to start without that edit, paper mode or `ReadOnlyApi=yes`.
+- **Daily restart** at 08:00 UTC reuses the session and enters no password.
+  IBKR ends that session early each Sunday, so expect one start by hand weekly.
+- Start: `sudo systemctl start ibgateway.service`. The login window rules above
+  still apply. After a failure, find out why in a browser before starting again.
 - Keep the watchdog off until it can tell a failed login from a crash. It calls
   `systemctl restart`, which `Restart=no` does not prevent.
