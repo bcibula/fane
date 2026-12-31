@@ -3,6 +3,73 @@
 
 # Sessions
 
+## 2026-12-31
+
+Covers work from December 28 to 31.
+
+### What changed
+- IBKR replaced the paper account. The old account (DUQ828227) is now historical; the new one is named only in `.env`, because this repository is public. Both paper logins share the live login's credentials, so paper mode is checked before every Gateway start.
+- Fane now works only with the one account named in `FANE_IBKR_ACCOUNT`. Any mismatch fires the kill token. Orders, trades and portfolio snapshots record their account, and historical orders and trades are protected from changes. This closes the August item on hardening multi-account behavior. Commits: 2bbf646 and 1d00a7f.
+- The production database was backed up and migrated. All 31 orders and 31 trades are preserved, and the integrity check passes.
+- Orders are blocked twice: `FANE_TRADING_ENABLED=false` in Fane and Read-Only API on in Gateway. SELL is blocked in code whatever the setting.
+- Supervised logins with Gateway 10.45 did not complete; an unsupported-version notice blocked startup. Gateway was upgraded to 10.50.1l and IBC to 3.24.2. The old versions are still on the VPS.
+- Gateway now runs as a permanent service with at most one login per start. It does not start at boot or restart after a failure, and IBC's own endless re-login loop is removed. Commit: 698b30e, published to main.
+- Brad started the service on December 30. It logged in on the first attempt, and Fane matched the new account.
+- The first daily restart, on December 31 at 08:00 UTC, reused the saved session without a new login. Gateway was back in 15 seconds and Fane reconnected by itself.
+- The new paper account is in CAD and holds no positions. The old account's holdings did not move to it.
+- Scheduled briefings on December 28, 29, 30 and 31 were saved and logged as emailed.
+- The Gateway watchdog was disabled, because its restarts could cause repeated logins.
+- All 206 tests pass.
+- CLAUDE.md now describes the current Gateway setup and gives the briefing time in Eastern time.
+
+### Open
+- Verify the first weekly session expiry (Sunday, January 3, 2027). IBKR ends the reusable session early that morning, so a start by hand is probably needed. Check Gateway's state first: a plain `start` does nothing if the service is still running but logged out. It is unknown whether a leftover saved-session file affects a manual start.
+- Decide when to turn trading on for the new paper account. It needs both `FANE_TRADING_ENABLED=true` and Read-Only API off in IBC, and a separate approval.
+- Fix briefing accuracy: the December 30 briefing wrongly called that day the last trading day of the year, and some briefings confuse percent with percentage points or make unsupported claims.
+- Write an operational recovery runbook: what to check, and what is safe to do, when Gateway, Fane, the briefing or the VPS fails. `infra/CONTROLLED_LOGIN.md` covers only Gateway logins.
+- Complete the deferred items from the December security review. Details are kept out of this public repository.
+- Update the IB Gateway section of PRINCIPLES.md, which still names Gateway 10.45, IBC 3.23.0 and Read-Only API off. Needs Brad's approval.
+- Decide how long to keep the old Gateway and IBC versions and the temporary login screenshots and test database.
+- Perform the next site-wide website-usability pass with special attention to real iPhone/Safari use. Review navigation, cards, tables, typography, tap targets, horizontal overflow, annotation interactions, Positions/Signals/Trades density, and places where mobile should simplify rather than merely shrink. The previously unresolved briefing-page left-margin/alignment issue may be evaluated in this broader usability context.
+- Revisit the Trades page purpose and information hierarchy. Brad wants the Orders and Trade Records tables to align more effectively and wants the page redesigned around the questions a human actually asks rather than around database tables.
+- Before the first deliberate position-closing SELL, review and implement the trade-close lifecycle. No verified path currently populates exit date/price and realized P&L when a position closes. SELL is now blocked in code until this exists.
+- Continue the Fane Learning Graph design when annotation/learning work resumes, including threaded follow-up discussion anchored to briefing passages and optional Obsidian projection/integration.
+- Design a Manual Order path for Brad-originated paper trades without requiring an artificial signal while preserving thesis, counter-argument, conviction, flinch, and human approval.
+- Brad intends a future paper purchase of 10 OpenText (OTEX) shares, now in the new paper account. Do not place it without the normal Brad-originated decision record and explicit approval. Do not invent the thesis, counter-argument, conviction, or flinch. Trading is currently disabled.
+- Consider future inflation-adjusted/real-return performance views. Preserve broker Gain/Loss as accounting truth; potential hierarchy is nominal return → CAD return → Canadian real return.
+- Deliberately review the pre-existing broad sudo grant `NOPASSWD: /usr/bin/tee /etc/systemd/system/*`. The new restart-only `fane.service` permission is working and should remain narrowly scoped; do not broaden it opportunistically.
+- Investigate recurring canonical SESSIONS.md retrieval truncation during bootstrap. Bounded-range/blob retrieval is a safe fallback, but repeated truncation remains session friction.
+- Remove or reconcile the obsolete Then Update Git / `git add -A` block in PROMPTS.md without reopening the validated bootstrap design.
+- Stage 3 signal-detection architecture remains deferred. Current sequencing is website usefulness first, then Phase 1 Year 1 learning, with Stage 3 still deferred until deliberately reopened.
+- Redesign the external IBKR watchdog before enabling it again. It is port-liveness based, cannot tell a failed login from a crash, and calls `systemctl restart`, which would start a new login. It is disabled. Do not add automatic recovery without a separate design decision.
+- IBKR read-only/trading-capability state detection remains separate from general API responsiveness and is parked for reconsideration before Stage 3.
+- Dedicated monitoring for silent IBC authentication or forced-password-rotation failures still does not exist. It matters more now: Gateway deliberately stays down after a failed login, and nothing notifies Brad.
+- Market snapshot dynamic price feed remains designed but not implemented.
+- Morning question engine remains designed but not implemented.
+- Verify `extractLearnSection()` topic extraction.
+- Fix the briefing-page left-margin alignment bug; it remained visually unverified in the Claude Code environment because no browser-capable rendering tool was available.
+- Migrate the remaining navigation and signal-card inline styles to CSS custom properties when convenient.
+- Complete the deferred dark-mode aesthetic pass for colours and fonts.
+- Evaluate a hash-chained audit trail at Stage 5.
+- Conduct a dedicated PRINCIPLES.md catch-up review. Include later consideration of the session idea "influence should not masquerade as authority"; no principle addition is currently approved.
+- Operationalize Principle 10 by mechanically surfacing principles, Year 1 topics, and reading recommendations in Fane.
+- Annotations page build remains pending Stage 3 and schema verification.
+- Fix annotation Markdown rendering in `renderAnnotationThread` and `appendThread`.
+- Complete annotation cleanup: deletion, highlight spans, and short-text selection.
+- Review the annotation API model for cost and quality alignment.
+- Conduct a dedicated working-model review session.
+- Continue OTEX, comparable-company, and FAANG watchlist work.
+- Explore the possible quiet mid-briefing LLM interpretive aperture only as a future design question: low-salience but attributable model synthesis/dissent/humour, with no decision or trading authority and no automatic downstream action.
+- Explore how LLM humour works mechanically as an OpenClaw Track 2 question.
+- Explore the confidence-calibration and tracing-layer product concept.
+- Verify in Brad's delivered inbox that the live briefing email contains the moved "View full briefing online" link; code/template and successful-send path are verified, but rendered inbox content has not been directly checked.
+- Determine the status of migrating historical fane.db data from the old VM to the VPS; current evidence remains suggestive but not conclusive.
+- Decide whether OpenClaw filesystem permissions should be applied now that they are confirmed absent.
+- Investigate the OpenClaw `gateway.controlUi.allowInsecureAuth=true` warning read-only before deciding whether any configuration change is appropriate.
+
+### Next
+- On or after Sunday, January 3, 2027, check Gateway's state before starting anything, then do one start by hand if it is needed, following `infra/CONTROLLED_LOGIN.md`. After that, return to the site-wide website-usability/mobile pass, especially real iPhone/Safari use. Trading stays disabled and the watchdog stays off until each is approved separately. Stage 3 signal detection remains deferred.
+
 ## 2026-08-10
 
 ### What changed

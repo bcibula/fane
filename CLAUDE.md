@@ -49,7 +49,7 @@ src/scheduler/daily.js (cron 9am ET, weekdays)
   → src/agent/email.js         (nodemailer: delivers email)
 ```
 
-The scheduler is **not** started by `npm start` — it runs separately. The systemd timer calls `fane-briefing.timer` at 13:00 UTC weekdays (9am ET).
+The scheduler is **not** started by `npm start` — it runs separately. The systemd timer `fane-briefing.timer` runs it at 9am Eastern on weekdays (13:00 UTC in summer, 14:00 UTC in winter).
 
 ### Data flow — signal approval → IBKR order
 
@@ -120,8 +120,12 @@ All timestamps flow through `src/utils/time.js`. No component constructs its own
 ## Infrastructure (production)
 
 - Hetzner VPS, Ubuntu, Helsinki
-- IB Gateway 10.45 runs headless via Xvfb (`:1`) + IBC 3.23.0 at `/opt/ibc`
-- Socket API on port 4002, paper trading, Read-Only API OFF
+- IB Gateway 10.50.1l (`/opt/ibgateway/1050`) runs headless via Xvfb (`:1`) + IBC 3.24.2 at `/opt/ibc-3.24.2`. The older `/opt/ibc` and `/usr/local/ibgateway` are unused.
+- Socket API on port 4002, paper trading, Read-Only API ON
+- **Every start of `ibgateway.service` is a login.** Never start or restart it without Brad's explicit approval, and never retry a failed login before finding the cause. It does not start at boot or restart itself.
+- Gateway restarts itself daily at 08:00 UTC without a new login. IBKR ends that session early each Sunday, so expect one start by hand weekly.
+- `infra/install-gateway-service.sh` installs the unit and removes IBC's re-login loop. Upgrading IBC means redoing that edit; the unit refuses to start without it.
+- `fane-gateway-watchdog.timer` stays disabled: it restarts Gateway, which would log in again.
 - Systemd: `fane.service` (web), `ibgateway.service`, `xvfb.service`
 - Network: Hetzner Cloud Firewall handles external access; server binds `0.0.0.0:3000` by design
 - Companion repo: `fane-openclaw` at `~/.openclaw/workspace/` (agent memory/identity layer)
